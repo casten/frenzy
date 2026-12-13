@@ -97,9 +97,12 @@ def board():
         tmp.replace(STATE / "board.json")
 
 
+def sessions():
+    return json.loads(herdr("agent", "list").stdout)["result"]["agents"]
+
+
 def agents():
-    out = json.loads(herdr("agent", "list").stdout)
-    return {a["name"]: a["agent_status"] for a in out["result"]["agents"] if a.get("name")}
+    return {a["name"]: a["agent_status"] for a in sessions() if a.get("name")}
 
 
 def active(data, worker):
@@ -139,6 +142,84 @@ def spawn(a):
         print(f"{a.name} ({a.kind}) ready in {path}")
 
 
+def adopt(a):
+    """Register an already running agent session (pane id or name) as a worker."""
+    live = sessions()
+    s = next((s for s in live if a.target in (s["pane_id"], s.get("name"))), None)
+    if not s:
+        sys.exit(f"fz: no running agent: {a.target} (see `herdr agent list`)")
+    pane, old = s["pane_id"], s.get("name")
+    if pane == os.environ.get("HERDR_PANE_ID"):
+        sys.exit("fz: cannot adopt the session running this command")
+    if (old or "").startswith("coord-") or a.name.startswith("coord-"):
+        sys.exit("fz: coord- names are coordinators, which cannot be workers")
+    cwd = s.get("foreground_cwd") or s.get("cwd") or ""
+    common = Path(cwd).is_dir() and run(
+        "git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd, check=False)
+    if not common or common.returncode or Path(common.stdout.strip()) != STATE.parent:
+        sys.exit(f"fz: {a.target} is in {cwd or 'an unknown directory'}, not in {ROOT}")
+    path = git("rev-parse", "--show-toplevel", cwd=cwd)
+    branch = git("branch", "--show-current", cwd=path)
+    with board() as data:
+        for name, w in data["workers"].items():
+            if name == old or w["pane"] == pane:
+                sys.exit(f"fz: that session is already worker {name}")
+            if Path(w["path"]) == Path(path):
+                sys.exit(f"fz: worker {name} already uses {path}")
+        if a.name in data["workers"] or any(
+                x.get("name") == a.name and x["pane_id"] != pane for x in live):
+            sys.exit(f"fz: the name {a.name} is already in use")
+        if old and old != a.name:
+            sys.exit(f"fz: that session is already named {old}; adopt it under that name")
+        main = base()
+        if not main:
+            sys.exit(f"fz: check out a branch in {ROOT} first")
+        if Path(path) != ROOT and branch in ("", main):
+            sys.exit(f"fz: {path} must be on its own branch, not {branch or 'a detached HEAD'}")
+        kind = a.kind or s.get("agent") or "unknown"
+        if not old:
+            herdr("agent", "rename", pane, a.name)
+        data.setdefault("base", main)
+        data["workers"][a.name] = {"kind": kind, "path": path, "pane": pane,
+                                   "branch": branch, "adopted": True}
+    print(f"adopted {a.name} ({kind}) in {path}")
+    if Path(path) != ROOT:
+        ahead = git("rev-list", "--count", f"{main}..{branch}", cwd=ROOT)
+        if ahead != "0":
+            print(f"note: {branch} has {ahead} commit(s) not on {main}; "
+                  "its first landing merges them too")
+
+
+def in_place(w):
+    """True for an adopted worker that works in the main project folder."""
+    return w.get("adopted") and Path(w["path"]) == ROOT
+
+
+def untracked():
+    return git("ls-files", "--others", "--exclude-standard", cwd=ROOT).splitlines()
+
+
+def check(path):
+    if os.access(Path(path) / "check.sh", os.X_OK):
+        p = run("./check.sh", cwd=path, check=False)
+        if p.returncode:
+            sys.exit(f"fz: check.sh failed:\n{p.stdout}{p.stderr}")
+
+
+def verify_in_place(task):
+    """Commits made in the main folder are already on base; check what is left."""
+    main = base()
+    if git("branch", "--show-current", cwd=ROOT) != main:
+        sys.exit(f"fz: {ROOT} must be on {main}. Do not switch it yourself; stop and report.")
+    left = git("status", "--porcelain", "--untracked-files=no", cwd=ROOT).splitlines()
+    left += sorted(set(untracked()) - set((task or {}).get("untracked", [])))
+    if left:
+        sys.exit("fz: uncommitted work in the main folder:\n" + "\n".join(left) +
+                 "\nCommit only what you changed. Never stash, discard or commit anyone "
+                 "else's work; if some remains, stop and report.")
+    check(ROOT)
+
+
 def add(a):
     with board() as data:
         for dep in a.after:
@@ -152,7 +233,7 @@ def add(a):
 def assign(a):
     with board() as data:
         task = get(data, "tasks", a.task)
-        get(data, "workers", a.worker)
+        worker = get(data, "workers", a.worker)
         waiting = [d for d in task["after"] if data["tasks"][d]["status"] != "done"]
         if task["status"] != "queued":
             sys.exit(f"fz: task {a.task} is {task['status']}")
@@ -160,9 +241,22 @@ def assign(a):
             sys.exit(f"fz: task {a.task} waits for task(s) {', '.join(waiting)}")
         if active(data, a.worker):
             sys.exit(f"fz: {a.worker} is busy with task {active(data, a.worker)}")
+        note = ""
+        if worker.get("adopted"):
+            want = base() if in_place(worker) else worker["branch"]
+            now = git("branch", "--show-current", cwd=worker["path"])
+            if now != want:
+                sys.exit(f"fz: {worker['path']} must be on {want}, not {now or 'a detached HEAD'}")
+            if in_place(worker):
+                task["untracked"] = untracked()
+                note = (f" You were adopted in the main project folder {ROOT}: follow "
+                        "'Adopted in the main folder' in WORKER.md instead of its steps.")
+            else:
+                note = (f" You were adopted: your worktree is {worker['path']} on branch "
+                        f"{want}. Stay on it.")
         msg = (f"You are worker '{a.worker}'. Follow {PLUGIN}/WORKER.md. "
                f"`fz` means {PLUGIN}/bin/fz. The base branch is {base()}. "
-               f"Your task is #{a.task}: {task['text']}")
+               f"Your task is #{a.task}: {task['text']}{note}")
         herdr("agent", "prompt", a.worker, msg)
         task.update(status="active", worker=a.worker)
     print(f"task {a.task} -> {a.worker}")
@@ -185,7 +279,8 @@ def show(_):
     data, live = load(), agents()
     print("WORKERS")
     for name, w in data["workers"].items():
-        print(f"  {name:10} {w['kind']:7} {live.get(name, 'gone'):8} task={active(data, name) or '-'}")
+        print(f"  {name:10} {w['kind']:7} {live.get(name, 'gone'):8} task={active(data, name) or '-'}"
+              f"{' adopted' if w.get('adopted') else ''}")
     print("TASKS")
     for tid, t in data["tasks"].items():
         after = f" after={','.join(t['after'])}" if t["after"] else ""
@@ -223,22 +318,30 @@ def land(_):
     """Run by a worker: rebase on the base branch, check, then fast-forward it."""
     here = git("rev-parse", "--show-toplevel")
     branch = git("branch", "--show-current")
-    if Path(here) == ROOT or not branch.startswith("agent/"):
+    data = load()
+    name, w = next(((n, w) for n, w in data["workers"].items()
+                    if w.get("adopted") and Path(w["path"]) == Path(here)), (None, {}))
+    if in_place(w):
+        verify_in_place(data["tasks"].get(active(data, name)))
+        print(f"nothing to merge: commits in {ROOT} are already on {base()}")
+        return
+    if w:
+        if branch != w["branch"]:
+            sys.exit(f"fz: land from branch {w['branch']}")
+    elif Path(here) == ROOT or not branch.startswith("agent/"):
         sys.exit("fz: land only from a worker worktree")
     if git("status", "--porcelain"):
-        sys.exit("fz: commit your changes first")
+        sys.exit("fz: commit your changes first" +
+                 (" (only your own; if others remain, stop and report)" if w else ""))
     main = base()
     with lock("land"):  # one landing at a time
         if git("branch", "--show-current", cwd=ROOT) != main or \
            git("status", "--porcelain", "--untracked-files=no", cwd=ROOT):
             sys.exit(f"fz: {ROOT} must be on {main} with no edits")
-        if run("git", "rebase", main, check=False).returncode:
+        if run("git", "rebase", "--no-autostash", main, check=False).returncode:
             sys.exit("fz: conflict. Resolve it keeping BOTH intents, run "
                      "`git rebase --continue`, then land again.")
-        if os.access(Path(here) / "check.sh", os.X_OK):
-            p = run("./check.sh", cwd=here, check=False)
-            if p.returncode:
-                sys.exit(f"fz: check.sh failed, nothing merged:\n{p.stdout}{p.stderr}")
+        check(here)
         git("merge", "--ff-only", branch, cwd=ROOT)
     print(f"landed {branch} on {main}")
 
@@ -247,9 +350,14 @@ def done(a):
     with board() as data:
         task = get(data, "tasks", a.task)
         worker = get(data, "workers", task["worker"] or "")
-        if git("status", "--porcelain", cwd=worker["path"]) or \
-           git("rev-list", "--count", f"{base()}..agent/{task['worker']}", cwd=ROOT) != "0":
-            sys.exit("fz: there is unlanded work. Commit and run `fz land` first.")
+        if in_place(worker):
+            verify_in_place(task)
+        else:
+            branch = worker.get("branch", f"agent/{task['worker']}")
+            if git("branch", "--show-current", cwd=worker["path"]) != branch or \
+               git("status", "--porcelain", cwd=worker["path"]) or \
+               git("rev-list", "--count", f"{base()}..{branch}", cwd=ROOT) != "0":
+                sys.exit("fz: there is unlanded work. Commit and run `fz land` first.")
         task.update(status="done", result=a.summary)
     print(f"task {a.task} done")
 
@@ -269,6 +377,11 @@ def stop(a):
     w = get(data, "workers", a.worker)
     if active(data, a.worker):
         sys.exit(f"fz: {a.worker} has an active task; requeue or cancel it first")
+    if w.get("adopted"):  # not ours: leave its session, workspace and checkout alone
+        with board() as data:
+            del data["workers"][a.worker]
+        print(f"unregistered {a.worker}; its session and {w['path']} are untouched")
+        return
     # git refuses to remove a worktree with uncommitted work
     git("worktree", "remove", w["path"], cwd=ROOT)
     herdr("workspace", "close", w["workspace"], check=False)
@@ -294,6 +407,8 @@ def arg(*flags, **kw):
 
 cmd("start", start, arg("--kind", default="claude", choices=["claude", "agy"]))
 cmd("spawn", spawn, arg("name"), arg("--kind", default="claude", choices=["claude", "agy", "codex", "gemini"]))
+cmd("adopt", adopt, arg("target"), arg("name"),
+    arg("--kind", choices=["claude", "agy", "codex", "gemini"]))
 cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
 cmd("assign", assign, arg("task"), arg("worker"))
 cmd("say", say, arg("worker"), arg("text"), arg("--wait", action="store_true"))

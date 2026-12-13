@@ -61,6 +61,29 @@ Running the action again for the same project jumps to its coordinator.
   project and commit it.
 - Worktrees are in `../<project>-workers/`; the task board is in `.git/frenzy/`.
 
+## Adopt a running agent
+
+To add an agent you already have open in herdr as a worker, run this from the
+project (or ask the coordinator to):
+
+    fz adopt TARGET NAME [--kind claude|agy|codex|gemini]
+
+`fz` is `bin/fz` in the plugin folder. `TARGET` is a pane id or agent name from
+`herdr agent list`. An unnamed agent is given `NAME`; a named one keeps its name,
+so `NAME` must match it. The agent must be in the project, and coordinators and
+existing workers are refused.
+
+An adopted worker stays in its current checkout; no worktree or branch is made:
+
+- **In the main project folder:** it commits straight to the base branch, so
+  `check.sh` only runs after the commit: `fz land` and `fz done` check but merge
+  nothing. Other workers cannot land while it has uncommitted edits.
+- **In another worktree:** it must be on its own branch, and `fz land` merges
+  everything on that branch.
+
+`fz stop NAME` only unregisters it. The session, its workspace and its files are
+left as they are.
+
 ## Update and uninstall
 
     herdr plugin update

@@ -20,6 +20,12 @@ files or commit; workers do all changes. Control workers with `fz`
 ## Workers
 - Use the agent type the user asks for (`fz spawn NAME --kind claude|agy`).
 - Reuse an idle worker before spawning. Keep at most 3 unless the user asks.
+- If the user wants an agent that is already running to help, run
+  `fz adopt TARGET NAME` (pane id or agent name, from `herdr agent list`).
+  Only adopt sessions the user points you to.
+- An adopted worker keeps its own checkout. In the main folder it commits
+  straight to the base branch, and its uncommitted edits stop other workers from
+  landing, so avoid running it alongside them. `fz stop` only unregisters it.
 
 ## Watching
 - While tasks are active, run `fz wait` in the background. When it returns,
