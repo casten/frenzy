@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """fz: task board and worker control for parallel agents in herdr."""
-import argparse, contextlib, fcntl, json, os, subprocess, sys, time
+import argparse, contextlib, fcntl, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 
@@ -19,11 +19,57 @@ def herdr(*args, check=True):
     return run(os.environ.get("HERDR_BIN_PATH", "herdr"), *args, check=check)
 
 
-# The main checkout, found from any worktree.
-COMMON = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-ROOT = COMMON.parent
-STATE = COMMON / "frenzy"  # shared by all worktrees, never committed
-FZ = ROOT / "bin" / "fz"
+PLUGIN = Path(__file__).resolve().parent.parent
+ROOT = STATE = None  # the project being worked on, set by find_project()
+
+
+def find_project(cwd=None):
+    """Find the main checkout from it or any of its worktrees."""
+    global ROOT, STATE
+    p = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd, check=False)
+    if p.returncode:
+        return False
+    common = Path(p.stdout.strip())
+    ROOT, STATE = common.parent, common / "frenzy"  # state is never committed
+    return True
+
+
+def base():
+    """The branch workers start from and land on."""
+    return load().get("base") or git("branch", "--show-current", cwd=ROOT)
+
+
+def notify(title, body=""):
+    print(title, body)
+    herdr("notification", "show", title, "--body", body, check=False)
+
+
+def start(a):
+    """Open a coordinator for the focused pane's project (plugin action)."""
+    ctx = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON", "{}"))
+    cwd = ctx.get("focused_pane_cwd") or ctx.get("workspace_cwd") or os.getcwd()
+    if not find_project(cwd):
+        notify("frenzy: not a git repository", f"{cwd}: run `git init` and commit first")
+        sys.exit(1)
+    if run("git", "rev-parse", "--verify", "-q", "HEAD", cwd=ROOT, check=False).returncode \
+            or not git("branch", "--show-current", cwd=ROOT):
+        notify("frenzy: cannot start", f"{ROOT} needs a commit and a checked-out branch")
+        sys.exit(1)
+    slug = re.sub(r"[^a-z0-9_-]", "-", ROOT.name.lower())[:26]
+    name = f"coord-{slug}"
+    if name in agents():
+        herdr("agent", "focus", name)
+        return
+    out = json.loads(herdr("workspace", "create", "--cwd", str(ROOT),
+                           "--label", name, "--focus").stdout)["result"]
+    prompt = (f"You are the coordinator for this project. Read {PLUGIN}/COORDINATOR.md "
+              f"and follow it. `fz` means {PLUGIN}/bin/fz. Then wait for my requests.")
+    # Passed at launch so it survives a trust or login dialog.
+    native = [prompt] if a.kind == "claude" else ["-i", prompt]
+    p = herdr("agent", "start", name, "--kind", a.kind, "--pane",
+              out["root_pane"]["pane_id"], "--timeout", "60000", "--", *native, check=False)
+    if p.returncode:
+        notify("frenzy: check the coordinator pane", "It may need a trust or login answer")
 
 
 @contextlib.contextmanager
@@ -75,11 +121,13 @@ def spawn(a):
     path = ROOT.parent / f"{ROOT.name}-workers" / a.name
     branch = f"agent/{a.name}"
     exists = not run("git", "rev-parse", "--verify", "-q", branch, cwd=ROOT, check=False).returncode
-    git("worktree", "add", str(path), *([branch] if exists else ["-b", branch, "main"]), cwd=ROOT)
+    main = base()
+    git("worktree", "add", str(path), *([branch] if exists else ["-b", branch, main]), cwd=ROOT)
     out = json.loads(herdr("workspace", "create", "--cwd", str(path),
                            "--label", a.name, "--no-focus").stdout)["result"]
     pane = out["root_pane"]["pane_id"]
     with board() as data:
+        data.setdefault("base", main)
         data["workers"][a.name] = {"kind": a.kind, "path": str(path), "pane": pane,
                                    "workspace": out["workspace"]["workspace_id"]}
     p = herdr("agent", "start", a.name, "--kind", a.kind, "--pane", pane,
@@ -112,7 +160,8 @@ def assign(a):
             sys.exit(f"fz: task {a.task} waits for task(s) {', '.join(waiting)}")
         if active(data, a.worker):
             sys.exit(f"fz: {a.worker} is busy with task {active(data, a.worker)}")
-        msg = (f"You are worker '{a.worker}'. Follow {ROOT}/WORKER.md. "
+        msg = (f"You are worker '{a.worker}'. Follow {PLUGIN}/WORKER.md. "
+               f"`fz` means {PLUGIN}/bin/fz. The base branch is {base()}. "
                f"Your task is #{a.task}: {task['text']}")
         herdr("agent", "prompt", a.worker, msg)
         task.update(status="active", worker=a.worker)
@@ -171,18 +220,19 @@ def wait(a):
 
 
 def land(_):
-    """Run by a worker: rebase on main, check, then fast-forward main."""
+    """Run by a worker: rebase on the base branch, check, then fast-forward it."""
     here = git("rev-parse", "--show-toplevel")
     branch = git("branch", "--show-current")
     if Path(here) == ROOT or not branch.startswith("agent/"):
         sys.exit("fz: land only from a worker worktree")
     if git("status", "--porcelain"):
         sys.exit("fz: commit your changes first")
+    main = base()
     with lock("land"):  # one landing at a time
-        if git("branch", "--show-current", cwd=ROOT) != "main" or \
+        if git("branch", "--show-current", cwd=ROOT) != main or \
            git("status", "--porcelain", "--untracked-files=no", cwd=ROOT):
-            sys.exit(f"fz: {ROOT} must be on main with no edits")
-        if run("git", "rebase", "main", check=False).returncode:
+            sys.exit(f"fz: {ROOT} must be on {main} with no edits")
+        if run("git", "rebase", main, check=False).returncode:
             sys.exit("fz: conflict. Resolve it keeping BOTH intents, run "
                      "`git rebase --continue`, then land again.")
         if os.access(Path(here) / "check.sh", os.X_OK):
@@ -190,7 +240,7 @@ def land(_):
             if p.returncode:
                 sys.exit(f"fz: check.sh failed, nothing merged:\n{p.stdout}{p.stderr}")
         git("merge", "--ff-only", branch, cwd=ROOT)
-    print(f"landed {branch} on main")
+    print(f"landed {branch} on {main}")
 
 
 def done(a):
@@ -198,8 +248,8 @@ def done(a):
         task = get(data, "tasks", a.task)
         worker = get(data, "workers", task["worker"] or "")
         if git("status", "--porcelain", cwd=worker["path"]) or \
-           git("rev-list", "--count", f"main..agent/{task['worker']}", cwd=ROOT) != "0":
-            sys.exit("fz: there is work not on main. Commit and run `fz land` first.")
+           git("rev-list", "--count", f"{base()}..agent/{task['worker']}", cwd=ROOT) != "0":
+            sys.exit("fz: there is unlanded work. Commit and run `fz land` first.")
         task.update(status="done", result=a.summary)
     print(f"task {a.task} done")
 
@@ -242,6 +292,7 @@ def arg(*flags, **kw):
     return flags, kw
 
 
+cmd("start", start, arg("--kind", default="claude", choices=["claude", "agy"]))
 cmd("spawn", spawn, arg("name"), arg("--kind", default="claude", choices=["claude", "agy", "codex", "gemini"]))
 cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
 cmd("assign", assign, arg("task"), arg("worker"))
@@ -256,4 +307,6 @@ cmd("cancel", cancel, arg("task"))
 cmd("stop", stop, arg("worker"))
 
 a = p.parse_args()
+if a.fn is not start and not find_project():
+    sys.exit("fz: not inside a git repository")
 a.fn(a)
