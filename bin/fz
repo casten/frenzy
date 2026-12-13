@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""fz: task board and worker control for parallel agents in herdr."""
+import argparse, contextlib, fcntl, json, os, subprocess, sys, time
+from pathlib import Path
+
+
+def run(*cmd, cwd=None, check=True):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode:
+        sys.exit(f"fz: `{' '.join(cmd[:4])}` failed:\n{(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def git(*args, cwd=None, check=True):
+    return run("git", *args, cwd=cwd, check=check).stdout.strip()
+
+
+def herdr(*args, check=True):
+    return run(os.environ.get("HERDR_BIN_PATH", "herdr"), *args, check=check)
+
+
+# The main checkout, found from any worktree.
+COMMON = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+ROOT = COMMON.parent
+STATE = COMMON / "frenzy"  # shared by all worktrees, never committed
+FZ = ROOT / "bin" / "fz"
+
+
+@contextlib.contextmanager
+def lock(name):
+    STATE.mkdir(exist_ok=True)
+    with open(STATE / f"{name}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def load():
+    try:
+        return json.loads((STATE / "board.json").read_text())
+    except FileNotFoundError:
+        return {"workers": {}, "tasks": {}}
+
+
+@contextlib.contextmanager
+def board():
+    with lock("board"):
+        data = load()
+        yield data
+        tmp = STATE / "board.tmp"
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(STATE / "board.json")
+
+
+def agents():
+    out = json.loads(herdr("agent", "list").stdout)
+    return {a["name"]: a["agent_status"] for a in out["result"]["agents"] if a.get("name")}
+
+
+def active(data, worker):
+    return next((i for i, t in data["tasks"].items()
+                 if t["worker"] == worker and t["status"] == "active"), None)
+
+
+def get(data, kind, key):
+    if key not in data[kind]:
+        sys.exit(f"fz: no such {kind[:-1]}: {key}")
+    return data[kind][key]
+
+
+def spawn(a):
+    if os.environ.get("HERDR_ENV") != "1":
+        sys.exit("fz: run this inside a herdr pane")
+    if a.name in load()["workers"] or a.name in agents():
+        sys.exit(f"fz: the name {a.name} is already in use")
+    path = ROOT.parent / f"{ROOT.name}-workers" / a.name
+    branch = f"agent/{a.name}"
+    exists = not run("git", "rev-parse", "--verify", "-q", branch, cwd=ROOT, check=False).returncode
+    git("worktree", "add", str(path), *([branch] if exists else ["-b", branch, "main"]), cwd=ROOT)
+    out = json.loads(herdr("workspace", "create", "--cwd", str(path),
+                           "--label", a.name, "--no-focus").stdout)["result"]
+    pane = out["root_pane"]["pane_id"]
+    with board() as data:
+        data["workers"][a.name] = {"kind": a.kind, "path": str(path), "pane": pane,
+                                   "workspace": out["workspace"]["workspace_id"]}
+    p = herdr("agent", "start", a.name, "--kind", a.kind, "--pane", pane,
+              "--timeout", "60000", check=False)
+    if p.returncode:
+        print(f"{a.name} is not ready. Look at its pane (there may be a trust or "
+              f"login prompt).\n{p.stderr.strip()}")
+    else:
+        print(f"{a.name} ({a.kind}) ready in {path}")
+
+
+def add(a):
+    with board() as data:
+        for dep in a.after:
+            get(data, "tasks", dep)
+        tid = str(len(data["tasks"]) + 1)
+        data["tasks"][tid] = {"text": a.text, "after": a.after, "status": "queued",
+                              "worker": None, "result": ""}
+    print(f"task {tid} queued")
+
+
+def assign(a):
+    with board() as data:
+        task = get(data, "tasks", a.task)
+        get(data, "workers", a.worker)
+        waiting = [d for d in task["after"] if data["tasks"][d]["status"] != "done"]
+        if task["status"] != "queued":
+            sys.exit(f"fz: task {a.task} is {task['status']}")
+        if waiting:
+            sys.exit(f"fz: task {a.task} waits for task(s) {', '.join(waiting)}")
+        if active(data, a.worker):
+            sys.exit(f"fz: {a.worker} is busy with task {active(data, a.worker)}")
+        msg = (f"You are worker '{a.worker}'. Follow {ROOT}/WORKER.md. "
+               f"Your task is #{a.task}: {task['text']}")
+        herdr("agent", "prompt", a.worker, msg)
+        task.update(status="active", worker=a.worker)
+    print(f"task {a.task} -> {a.worker}")
+
+
+def say(a):
+    get(load(), "workers", a.worker)
+    herdr("agent", "prompt", a.worker, a.text,
+          *(["--wait", "--timeout", "600000"] if a.wait else []))
+    if a.wait:
+        read(a)
+
+
+def read(a):
+    print(herdr("agent", "read", a.worker, "--source", "recent-unwrapped",
+                "--lines", str(getattr(a, "lines", 80))).stdout)
+
+
+def show(_):
+    data, live = load(), agents()
+    print("WORKERS")
+    for name, w in data["workers"].items():
+        print(f"  {name:10} {w['kind']:7} {live.get(name, 'gone'):8} task={active(data, name) or '-'}")
+    print("TASKS")
+    for tid, t in data["tasks"].items():
+        after = f" after={','.join(t['after'])}" if t["after"] else ""
+        result = f" => {t['result']}" if t["result"] else ""
+        print(f"  #{tid} {t['status']:9} {t['worker'] or '-':10}{after} {t['text']}{result}")
+
+
+def wait(a):
+    """Block until an active task finishes or its worker needs attention."""
+    start = {i for i, t in load()["tasks"].items() if t["status"] == "active"}
+    if not start:
+        print("no active tasks")
+        return
+    quiet = {}
+    deadline = time.time() + a.timeout
+    while time.time() < deadline:
+        data, live, news = load(), agents(), []
+        for tid in start:
+            t = data["tasks"][tid]
+            state = live.get(t["worker"], "gone")
+            if t["status"] != "active":
+                news.append(f"task {tid} {t['status']}: {t['result']}")
+                continue
+            quiet[tid] = quiet.get(tid, 0) + 1 if state != "working" else 0
+            if quiet[tid] >= 3:  # not just a momentary pause
+                news.append(f"task {tid}: {t['worker']} is {state} but has not finished")
+        if news:
+            print("\n".join(news))
+            return
+        time.sleep(5)
+    print("timed out; tasks still running")
+
+
+def land(_):
+    """Run by a worker: rebase on main, check, then fast-forward main."""
+    here = git("rev-parse", "--show-toplevel")
+    branch = git("branch", "--show-current")
+    if Path(here) == ROOT or not branch.startswith("agent/"):
+        sys.exit("fz: land only from a worker worktree")
+    if git("status", "--porcelain"):
+        sys.exit("fz: commit your changes first")
+    with lock("land"):  # one landing at a time
+        if git("branch", "--show-current", cwd=ROOT) != "main" or \
+           git("status", "--porcelain", "--untracked-files=no", cwd=ROOT):
+            sys.exit(f"fz: {ROOT} must be on main with no edits")
+        if run("git", "rebase", "main", check=False).returncode:
+            sys.exit("fz: conflict. Resolve it keeping BOTH intents, run "
+                     "`git rebase --continue`, then land again.")
+        if os.access(Path(here) / "check.sh", os.X_OK):
+            p = run("./check.sh", cwd=here, check=False)
+            if p.returncode:
+                sys.exit(f"fz: check.sh failed, nothing merged:\n{p.stdout}{p.stderr}")
+        git("merge", "--ff-only", branch, cwd=ROOT)
+    print(f"landed {branch} on main")
+
+
+def done(a):
+    with board() as data:
+        task = get(data, "tasks", a.task)
+        worker = get(data, "workers", task["worker"] or "")
+        if git("status", "--porcelain", cwd=worker["path"]) or \
+           git("rev-list", "--count", f"main..agent/{task['worker']}", cwd=ROOT) != "0":
+            sys.exit("fz: there is work not on main. Commit and run `fz land` first.")
+        task.update(status="done", result=a.summary)
+    print(f"task {a.task} done")
+
+
+def requeue(a):
+    with board() as data:
+        get(data, "tasks", a.task).update(status="queued", worker=None)
+
+
+def cancel(a):
+    with board() as data:
+        get(data, "tasks", a.task).update(status="cancelled")
+
+
+def stop(a):
+    data = load()
+    w = get(data, "workers", a.worker)
+    if active(data, a.worker):
+        sys.exit(f"fz: {a.worker} has an active task; requeue or cancel it first")
+    # git refuses to remove a worktree with uncommitted work
+    git("worktree", "remove", w["path"], cwd=ROOT)
+    herdr("workspace", "close", w["workspace"], check=False)
+    with board() as data:
+        del data["workers"][a.worker]
+    print(f"stopped {a.worker}; branch agent/{a.worker} kept")
+
+
+p = argparse.ArgumentParser(prog="fz", description=__doc__)
+sub = p.add_subparsers(required=True)
+
+
+def cmd(name, fn, *args):
+    c = sub.add_parser(name, help=(fn.__doc__ or name))
+    for flags, kw in args:
+        c.add_argument(*flags, **kw)
+    c.set_defaults(fn=fn)
+
+
+def arg(*flags, **kw):
+    return flags, kw
+
+
+cmd("spawn", spawn, arg("name"), arg("--kind", default="claude", choices=["claude", "agy", "codex", "gemini"]))
+cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
+cmd("assign", assign, arg("task"), arg("worker"))
+cmd("say", say, arg("worker"), arg("text"), arg("--wait", action="store_true"))
+cmd("read", read, arg("worker"), arg("--lines", type=int, default=80))
+cmd("status", show)
+cmd("wait", wait, arg("--timeout", type=int, default=3600))
+cmd("land", land)
+cmd("done", done, arg("task"), arg("summary"))
+cmd("requeue", requeue, arg("task"))
+cmd("cancel", cancel, arg("task"))
+cmd("stop", stop, arg("worker"))
+
+a = p.parse_args()
+a.fn(a)
