@@ -84,6 +84,20 @@ An adopted worker stays in its current checkout; no worktree or branch is made:
 `fz stop NAME` only unregisters it. The session, its workspace and its files are
 left as they are.
 
+## Renaming
+
+`fz` tracks each worker by its herdr terminal id, not its name, so renaming an
+agent or workspace in herdr never loses the worker: every command picks up the
+current name, and `fz status` shows it (plus the workspace label if it differs).
+The old name still works as an argument.
+
+    fz rename OLD NEW
+
+renames the board entry, the herdr agent and the workspace label together,
+without touching the session. A worker's branch and worktree keep their original
+names (`agent/OLD`, `../<project>-workers/OLD`). A workspace that is not the
+worker's own (an adopted agent's) is only relabelled if it was labelled `OLD`.
+
 ## Deploying
 
 The coordinator keeps a worker open until its change is deployed, unless you say

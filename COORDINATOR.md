@@ -21,6 +21,10 @@ files or commit; workers do all changes. Control workers with `fz`
 ## Workers
 - Use the agent type the user asks for (`fz spawn NAME --kind claude|agy`).
 - Reuse an idle worker before spawning. Keep at most 3 unless the user asks.
+  Give a reused worker a name for its new task: `fz rename OLD NEW` (renames the
+  board entry, herdr agent and workspace label; the session is untouched).
+- Workers are tracked by terminal id, so renames in herdr are fine. `fz status`
+  shows the current name; the old name still works as an argument.
 - If the user wants an agent that is already running to help, run
   `fz adopt TARGET NAME` (pane id or agent name, from `herdr agent list`).
   Only adopt sessions the user points you to.

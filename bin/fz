@@ -105,6 +105,68 @@ def agents():
     return {a["name"]: a["agent_status"] for a in sessions() if a.get("name")}
 
 
+def labels():
+    out = json.loads(herdr("workspace", "list").stdout)["result"]["workspaces"]
+    return {x["workspace_id"]: x["label"] for x in out}
+
+
+def live_of(w, live):
+    """The running session of a worker. Found by terminal id, which herdr keeps
+    when an agent or workspace is renamed; older records fall back to pane id."""
+    if w.get("terminal"):
+        return next((s for s in live if s.get("terminal_id") == w["terminal"]), None)
+    return next((s for s in live if s["pane_id"] == w["pane"]), None)
+
+
+def state(w, live):
+    s = live_of(w, live)
+    return s["agent_status"] if s else "gone"
+
+
+def target(w):
+    """What to tell herdr to address this worker: its current pane."""
+    s = live_of(w, sessions())
+    return s["pane_id"] if s else w["pane"]
+
+
+def rekey(data, old, new):
+    """Rename a worker on the board, keeping its old name as an alias."""
+    data["workers"] = {(new if k == old else k): v for k, v in data["workers"].items()}
+    w = data["workers"][new]
+    w["aliases"] = [x for x in w.get("aliases", []) if x != new] + [old]
+    for t in data["tasks"].values():
+        if t["worker"] == old:
+            t["worker"] = new
+
+
+def sync():
+    """Follow renames made in herdr: refresh each worker's ids, name and label."""
+    if not load()["workers"]:
+        return
+    live, wss = sessions(), labels()
+    with board() as data:
+        for name, w in list(data["workers"].items()):
+            s = live_of(w, live)
+            if not s:
+                continue  # gone, or not started yet; never drop it for that
+            w.update(terminal=s["terminal_id"], pane=s["pane_id"], workspace=s["workspace_id"])
+            if s["workspace_id"] in wss:
+                w["label"] = wss[s["workspace_id"]]
+            cur = s.get("name")
+            if cur and cur != name and cur not in data["workers"]:
+                rekey(data, name, cur)
+
+
+def who(data, key):
+    """A worker's current board name, from its current or an earlier name."""
+    if key in data["workers"]:
+        return key
+    for name, w in data["workers"].items():
+        if key in w.get("aliases", []):
+            return name
+    sys.exit(f"fz: no such worker: {key}")
+
+
 def active(data, worker):
     return next((i for i, t in data["tasks"].items()
                  if t["worker"] == worker and t["status"] == "active"), None)
@@ -116,10 +178,16 @@ def get(data, kind, key):
     return data[kind][key]
 
 
+def taken(data):
+    """Every name a worker has had on the board."""
+    return {n for n, w in data["workers"].items()} | \
+        {x for w in data["workers"].values() for x in w.get("aliases", [])}
+
+
 def spawn(a):
     if os.environ.get("HERDR_ENV") != "1":
         sys.exit("fz: run this inside a herdr pane")
-    if a.name in load()["workers"] or a.name in agents():
+    if a.name in taken(load()) or a.name in agents():
         sys.exit(f"fz: the name {a.name} is already in use")
     path = ROOT.parent / f"{ROOT.name}-workers" / a.name
     branch = f"agent/{a.name}"
@@ -132,9 +200,11 @@ def spawn(a):
     with board() as data:
         data.setdefault("base", main)
         data["workers"][a.name] = {"kind": a.kind, "path": str(path), "pane": pane,
+                                   "branch": branch,
                                    "workspace": out["workspace"]["workspace_id"]}
     p = herdr("agent", "start", a.name, "--kind", a.kind, "--pane", pane,
               "--timeout", "60000", check=False)
+    sync()  # records the terminal id
     if p.returncode:
         print(f"{a.name} is not ready. Look at its pane (there may be a trust or "
               f"login prompt).\n{p.stderr.strip()}")
@@ -162,11 +232,11 @@ def adopt(a):
     branch = git("branch", "--show-current", cwd=path)
     with board() as data:
         for name, w in data["workers"].items():
-            if name == old or w["pane"] == pane:
+            if name == old or w["pane"] == pane or w.get("terminal") == s["terminal_id"]:
                 sys.exit(f"fz: that session is already worker {name}")
             if Path(w["path"]) == Path(path):
                 sys.exit(f"fz: worker {name} already uses {path}")
-        if a.name in data["workers"] or any(
+        if a.name in taken(data) or any(
                 x.get("name") == a.name and x["pane_id"] != pane for x in live):
             sys.exit(f"fz: the name {a.name} is already in use")
         if old and old != a.name:
@@ -181,6 +251,7 @@ def adopt(a):
             herdr("agent", "rename", pane, a.name)
         data.setdefault("base", main)
         data["workers"][a.name] = {"kind": kind, "path": path, "pane": pane,
+                                   "terminal": s["terminal_id"], "workspace": s["workspace_id"],
                                    "branch": branch, "adopted": True}
     print(f"adopted {a.name} ({kind}) in {path}")
     if Path(path) != ROOT:
@@ -257,35 +328,40 @@ def assign(a):
         msg = (f"You are worker '{a.worker}'. Follow {PLUGIN}/WORKER.md. "
                f"`fz` means {PLUGIN}/bin/fz. The base branch is {base()}. "
                f"Your task is #{a.task}: {task['text']}{note}")
-        herdr("agent", "prompt", a.worker, msg)
+        herdr("agent", "prompt", target(worker), msg)
         task.update(status="active", worker=a.worker)
     print(f"task {a.task} -> {a.worker}")
 
 
 def say(a):
-    get(load(), "workers", a.worker)
-    herdr("agent", "prompt", a.worker, a.text,
+    w = get(load(), "workers", a.worker)
+    herdr("agent", "prompt", target(w), a.text,
           *(["--wait", "--timeout", "600000"] if a.wait else []))
     if a.wait:
         read(a)
 
 
 def read(a):
-    print(herdr("agent", "read", a.worker, "--source", "recent-unwrapped",
+    print(herdr("agent", "read", target(get(load(), "workers", a.worker)), "--source", "recent-unwrapped",
                 "--lines", str(getattr(a, "lines", 80))).stdout)
 
 
 def show(_):
-    data, live = load(), agents()
+    data, live = load(), sessions()
     print("WORKERS")
     for name, w in data["workers"].items():
-        print(f"  {name:10} {w['kind']:7} {live.get(name, 'gone'):8} task={active(data, name) or '-'}"
-              f"{' adopted' if w.get('adopted') else ''}")
+        label = f" label={w['label']}" if w.get("label") not in (None, name) else ""
+        print(f"  {name:10} {w['kind']:7} {state(w, live):8} task={active(data, name) or '-'}"
+              f"{' adopted' if w.get('adopted') else ''}{label}")
     print("TASKS")
     for tid, t in data["tasks"].items():
         after = f" after={','.join(t['after'])}" if t["after"] else ""
         result = f" => {t['result']}" if t["result"] else ""
         print(f"  #{tid} {t['status']:9} {t['worker'] or '-':10}{after} {t['text']}{result}")
+
+
+def state_of(data, name, live):
+    return state(data["workers"][name], live) if name in data["workers"] else "gone"
 
 
 def wait(a):
@@ -297,13 +373,14 @@ def wait(a):
     quiet = {}
     deadline = time.time() + a.timeout
     while time.time() < deadline:
-        data, live, news = load(), agents(), []
+        sync()
+        data, live, news = load(), sessions(), []
         for tid in start:
             t = data["tasks"][tid]
-            state = live.get(t["worker"], "gone")
             if t["status"] != "active":
                 news.append(f"task {tid} {t['status']}: {t['result']}")
                 continue
+            state = state_of(data, t["worker"], live)
             quiet[tid] = quiet.get(tid, 0) + 1 if state != "working" else 0
             if quiet[tid] >= 3:  # not just a momentary pause
                 news.append(f"task {tid}: {t['worker']} is {state} but has not finished")
@@ -346,6 +423,11 @@ def land(_):
     print(f"landed {branch} on {main}")
 
 
+def worker_branch(w, name):
+    return w.get("branch") or git("branch", "--show-current", cwd=w["path"]) \
+        if Path(w["path"]).is_dir() else f"agent/{name}"
+
+
 def done(a):
     with board() as data:
         task = get(data, "tasks", a.task)
@@ -353,7 +435,7 @@ def done(a):
         if in_place(worker):
             verify_in_place(task)
         else:
-            branch = worker.get("branch", f"agent/{task['worker']}")
+            branch = worker_branch(worker, task["worker"])
             if git("branch", "--show-current", cwd=worker["path"]) != branch or \
                git("status", "--porcelain", cwd=worker["path"]) or \
                git("rev-list", "--count", f"{base()}..{branch}", cwd=ROOT) != "0":
@@ -383,11 +465,37 @@ def stop(a):
         print(f"unregistered {a.worker}; its session and {w['path']} are untouched")
         return
     # git refuses to remove a worktree with uncommitted work
+    branch = worker_branch(w, a.worker)
     git("worktree", "remove", w["path"], cwd=ROOT)
     herdr("workspace", "close", w["workspace"], check=False)
     with board() as data:
         del data["workers"][a.worker]
-    print(f"stopped {a.worker}; branch agent/{a.worker} kept")
+    print(f"stopped {a.worker}; branch {branch} kept")
+
+
+def rename(a):
+    """Rename a worker on the board, its herdr agent and its workspace label."""
+    if a.new.startswith("coord-") or not re.fullmatch(r"[\w-]+", a.new):
+        sys.exit(f"fz: bad name: {a.new}")
+    data = load()
+    old = a.worker
+    w = data["workers"][old]
+    if old == a.new:
+        return
+    if a.new in taken(data) or a.new in agents():
+        sys.exit(f"fz: the name {a.new} is already in use")
+    s = live_of(w, sessions())
+    if s:  # the session itself is not touched, only its names
+        herdr("agent", "rename", s["pane_id"], a.new)
+        wsid = s["workspace_id"]
+        if not w.get("adopted") or labels().get(wsid) == old:
+            herdr("workspace", "rename", wsid, a.new)
+    else:
+        print(f"note: {old} is not running; renamed on the board only")
+    with board() as data:
+        rekey(data, old, a.new)
+    sync()
+    print(f"renamed {old} -> {a.new}")
 
 
 p = argparse.ArgumentParser(prog="fz", description=__doc__)
@@ -420,8 +528,13 @@ cmd("done", done, arg("task"), arg("summary"))
 cmd("requeue", requeue, arg("task"))
 cmd("cancel", cancel, arg("task"))
 cmd("stop", stop, arg("worker"))
+cmd("rename", rename, arg("worker"), arg("new"))
 
 a = p.parse_args()
 if a.fn is not start and not find_project():
     sys.exit("fz: not inside a git repository")
+if a.fn is not start:
+    sync()
+    if hasattr(a, "worker"):
+        a.worker = who(load(), a.worker)
 a.fn(a)
