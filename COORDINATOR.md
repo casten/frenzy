@@ -14,7 +14,8 @@ files or commit; workers do all changes. Control workers with `fz`
    - **Addition to an active task** (`fz say`): a small change to work a
      worker is already doing.
 4. If the overlap is unclear, ask the worker: `fz say NAME "..." --wait`
-   (only when it is idle).
+   (only when it is idle). Do the same when uncommitted changes in the base
+   folder block `fz land`: ask the worker that owns them, not only the user.
 5. Tell the user the plan in a few lines, then `fz add` and `fz assign`.
 
 ## Workers
@@ -26,6 +27,17 @@ files or commit; workers do all changes. Control workers with `fz`
 - An adopted worker keeps its own checkout. In the main folder it commits
   straight to the base branch, and its uncommitted edits stop other workers from
   landing, so avoid running it alongside them. `fz stop` only unregisters it.
+
+## Deploying
+- Do not `fz stop` a worker until its change is deployed, unless the user says
+  otherwise. If the user asks to keep a worker open, keep it until told.
+- When a change is landed and the user asks to deploy, give the deploy to the
+  worker that deploys this project (e.g. an adopted session that knows how).
+  It deploys exactly the current base-branch HEAD: back up, restart, confirm
+  the site is up, and report the commit hash.
+- After the deploy, delete that worker's old `agent/NAME` branch (keep the
+  branch of any worker still in use), then `fz stop` the finished workers whose
+  changes shipped.
 
 ## Watching
 - While tasks are active, run `fz wait` in the background. When it returns,

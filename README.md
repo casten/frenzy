@@ -84,6 +84,21 @@ An adopted worker stays in its current checkout; no worktree or branch is made:
 `fz stop NAME` only unregisters it. The session, its workspace and its files are
 left as they are.
 
+## Deploying
+
+The coordinator keeps a worker open until its change is deployed, unless you say
+otherwise; tell it if you want a worker kept open until further notice. When you
+ask it to deploy a landed change, it hands the deploy to the worker that deploys
+your project (for example an adopted session that knows how). That worker
+deploys exactly the current base-branch HEAD: it backs up, restarts, confirms
+the site is up and reports the commit hash. The coordinator then deletes the old
+`agent/NAME` branch (keeping the branch of any worker still in use) and stops
+the finished workers whose changes shipped.
+
+If `fz land` is blocked by uncommitted changes in the base folder, or it is
+unclear whether tasks overlap, the coordinator asks the worker that owns those
+changes before bothering you.
+
 ## Update and uninstall
 
     herdr plugin update
