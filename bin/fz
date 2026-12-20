@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """fz: task board and worker control for parallel agents in herdr."""
-import argparse, contextlib, fcntl, json, os, re, subprocess, sys, time
+import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 
@@ -44,17 +44,59 @@ def notify(title, body=""):
     herdr("notification", "show", title, "--body", body, check=False)
 
 
+def fail(problem, fix, cwd=None):
+    """Explain a startup failure where the user will see it: a notification plus
+    a focused workspace that prints the problem and how to fix it."""
+    text = f"frenzy could not start a coordinator.\n\nProblem:\n  {problem}\n\nHow to fix:\n  {fix}\n"
+    print(text, file=sys.stderr)
+    try:
+        import tempfile
+        notify("frenzy: cannot start", problem)
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="frenzy-", delete=False) as f:
+            f.write(text)
+        out = json.loads(herdr("workspace", "create", "--cwd", cwd if cwd and Path(cwd).is_dir()
+                               else str(Path.home()), "--label", "frenzy-error", "--focus").stdout)
+        pane = out["result"]["root_pane"]["pane_id"]
+        herdr("pane", "send-text", pane, f"clear; cat {f.name}; rm -f {f.name}\n")
+    except BaseException:
+        pass  # the notification and stderr already carry the message
+    sys.exit(1)
+
+
 def start(a):
     """Open a coordinator for the focused pane's project (plugin action)."""
     ctx = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON", "{}"))
     cwd = ctx.get("focused_pane_cwd") or ctx.get("workspace_cwd") or os.getcwd()
+    try:
+        _start(a, cwd)
+    except SystemExit as e:
+        if isinstance(e.code, str):  # a failed git/herdr command, from run()
+            fail(e.code, "Fix the cause above and invoke the action again. Check "
+                 "`herdr plugin log --plugin frenzy` and that herdr is 0.9.5 or newer.", cwd)
+        raise
+    except Exception as e:
+        fail(f"unexpected error: {e!r}", "Invoke the action again; if it repeats, check "
+             "`herdr plugin log --plugin frenzy`.", cwd)
+
+
+def _start(a, cwd):
+    if not shutil.which(a.kind):
+        fail(f"the `{a.kind}` command was not found on PATH.",
+             f"Install {a.kind} and log in to it, or use the other action "
+             "(frenzy.claude / frenzy.agy). Then invoke the action again.", cwd)
     if not find_project(cwd):
-        notify("frenzy: not a git repository", f"{cwd}: run `git init` and commit first")
-        sys.exit(1)
-    if run("git", "rev-parse", "--verify", "-q", "HEAD", cwd=ROOT, check=False).returncode \
-            or not git("branch", "--show-current", cwd=ROOT):
-        notify("frenzy: cannot start", f"{ROOT} needs a commit and a checked-out branch")
-        sys.exit(1)
+        fail(f"{cwd} is not inside a git repository.",
+             "Focus a pane in your project and invoke the action again. For a new "
+             "project, first run in that folder:\n    git init && git add -A && "
+             'git commit -m "initial commit"', cwd)
+    if run("git", "rev-parse", "--verify", "-q", "HEAD", cwd=ROOT, check=False).returncode:
+        fail(f"{ROOT} has no commits yet.",
+             'Run in that folder:\n    git add -A && git commit -m "initial commit"\n'
+             "then invoke the action again.", cwd)
+    if not git("branch", "--show-current", cwd=ROOT):
+        fail(f"{ROOT} has no branch checked out (detached HEAD).",
+             f"Run `git switch <branch>` in {ROOT} (workers merge into it), then "
+             "invoke the action again.", cwd)
     slug = re.sub(r"[^a-z0-9_-]", "-", ROOT.name.lower())[:26]
     name = f"coord-{slug}"
     if name in agents():
@@ -69,7 +111,9 @@ def start(a):
     p = herdr("agent", "start", name, "--kind", a.kind, "--pane",
               out["root_pane"]["pane_id"], "--timeout", "60000", "--", *native, check=False)
     if p.returncode:
-        notify("frenzy: check the coordinator pane", "It may need a trust or login answer")
+        notify("frenzy: check the coordinator pane",
+               "It may be waiting for a trust or login answer. Answer it in that "
+               f"workspace ({name}); if {a.kind} is not logged in, log in there.")
 
 
 @contextlib.contextmanager

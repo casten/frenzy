@@ -51,6 +51,11 @@ Then run `herdr server reload-config`.
 
 Running the action again for the same project jumps to its coordinator.
 
+If it cannot start (not a git repository, no commit or branch, agent CLI not
+installed), it shows a notification and opens a `frenzy-error` workspace that
+explains the problem and how to fix it. `herdr plugin log --plugin frenzy` shows
+the raw output. Close that workspace when done.
+
 ## While it runs
 
 - Each worker has its own workspace. Click into it to watch or to answer
