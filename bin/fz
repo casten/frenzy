@@ -79,6 +79,59 @@ def start(a):
              "`herdr plugin log --plugin frenzy`.", cwd)
 
 
+def coordinator_name():
+    return "coord-" + re.sub(r"[^a-z0-9_-]", "-", ROOT.name.lower())[:26]
+
+
+def in_project(cwd):
+    """True when cwd is in this project's main folder or one of its worktrees."""
+    if not cwd or not Path(cwd).is_dir():
+        return False
+    p = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd, check=False)
+    return not p.returncode and Path(p.stdout.strip()) == STATE.parent
+
+
+def coordinate(a):
+    """Make the agent session running this command the project's coordinator."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    if os.environ.get("HERDR_ENV") != "1" or not pane:
+        sys.exit("fz: run this inside a herdr pane")
+    if run("git", "rev-parse", "--verify", "-q", "HEAD", cwd=ROOT, check=False).returncode:
+        sys.exit(f"fz: {ROOT} has no commits yet")
+    if not git("branch", "--show-current", cwd=ROOT):
+        sys.exit(f"fz: {ROOT} has no branch checked out (workers merge into it)")
+    live, name = sessions(), coordinator_name()
+    s = next((s for s in live if s["pane_id"] == pane), None)
+    if not s:
+        sys.exit("fz: herdr sees no agent in this pane; ask your agent to run this command")
+    old = s.get("name") or ""
+    if old != name:
+        if old.startswith("coord-"):
+            sys.exit(f"fz: this session already coordinates another project ({old})")
+        if any(x.get("name") == name for x in live):
+            sys.exit(f"fz: {name} is already running: `herdr agent focus {name}`")
+    with board() as data:
+        if any(w.get("terminal") == s["terminal_id"] or w["pane"] == pane
+               for w in data["workers"].values()):
+            sys.exit("fz: this session is a worker; a worker cannot coordinate")
+        if old != name:
+            herdr("agent", "rename", pane, name)
+        data["coordinator"] = s["terminal_id"]
+    print(f"This session is now {name}, the coordinator for {ROOT}.\n"
+          f"Read {PLUGIN}/COORDINATOR.md and follow it. `fz` means {PLUGIN}/bin/fz.")
+
+
+def here(a):
+    """Ask the focused agent to become the coordinator (plugin action)."""
+    ctx = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON", "{}"))
+    prompt = (f"Run `{PLUGIN}/bin/fz coordinate` and follow the instructions it prints. "
+              "Then wait for my requests.")
+    pane = ctx.get("focused_pane_id")
+    if not pane or herdr("agent", "prompt", pane, prompt, check=False).returncode:
+        fail("the focused pane has no agent that can take a prompt.",
+             "Focus an idle agent pane in your project and invoke the action again.")
+
+
 def _start(a, cwd):
     if not shutil.which(a.kind):
         fail(f"the `{a.kind}` command was not found on PATH.",
@@ -97,8 +150,7 @@ def _start(a, cwd):
         fail(f"{ROOT} has no branch checked out (detached HEAD).",
              f"Run `git switch <branch>` in {ROOT} (workers merge into it), then "
              "invoke the action again.", cwd)
-    slug = re.sub(r"[^a-z0-9_-]", "-", ROOT.name.lower())[:26]
-    name = f"coord-{slug}"
+    name = coordinator_name()
     if name in agents():
         herdr("agent", "focus", name)
         return
@@ -183,6 +235,82 @@ def rekey(data, old, new):
             t["worker"] = new
 
 
+# herdr shows these workspace tokens: workers nest under `parent_workspace`, and
+# the coordinator's `task_*` tokens fill its task list.
+MAX_TASKS = 28  # herdr keeps at most 32 tokens per workspace
+RECENT_DONE = 8
+
+
+def task_tokens(data, live):
+    by_id = sorted(data["tasks"].items(), key=lambda x: int(x[0]))
+    of = lambda status: [x for x in by_id if x[1]["status"] == status]
+    open_tasks = of("active") + of("queued")
+    shown = (open_tasks + of("done")[::-1][:RECENT_DONE])[:MAX_TASKS]
+    tokens = {"task_list": "tasks"}
+    for tid, t in shown:
+        status, w = t["status"], data["workers"].get(t["worker"])
+        if status == "active" and w and state(w, live) == "blocked":
+            status = "blocked"
+        value = "|".join([status, str(t.get("progress", 0)), (t["worker"] or "")[:16],
+                          " ".join(t["text"].split())])
+        tokens[f"task_{tid}"] = value[:80].strip()
+    hidden = len(open_tasks) - MAX_TASKS
+    if hidden > 0:
+        tokens["task_more"] = str(hidden)
+    return tokens
+
+
+def report(workspace, changes):
+    """Set (or with None, clear) workspace tokens, within herdr's per-request limit."""
+    items = list(changes.items())
+    for i in range(0, len(items), 16):
+        args = []
+        for key, value in items[i:i + 16]:
+            args += ["--clear-token", key] if value is None else ["--token", f"{key}={value}"]
+        herdr("workspace", "report-metadata", workspace, "--source", "frenzy", *args, check=False)
+
+
+def publish():
+    """Bring herdr's view of the board up to date. Best effort: the board is the
+    truth, so a failure here never fails a command."""
+    if not (STATE / "board.json").exists() or os.environ.get("HERDR_ENV") != "1":
+        return
+    try:
+        with lock("publish"):
+            data, live = load(), sessions()
+            name = coordinator_name()
+            coord = next((s for s in live if s.get("name") == name
+                          and in_project(s.get("foreground_cwd") or s.get("cwd"))), None) \
+                or next((s for s in live if data.get("coordinator")
+                         and s.get("terminal_id") == data["coordinator"]), None)
+            if not coord:
+                return
+            out = json.loads(herdr("workspace", "list").stdout)["result"]["workspaces"]
+            current = {x["workspace_id"]: x.get("tokens") or {} for x in out}
+            parent = coord["workspace_id"]
+            want = {parent: task_tokens(data, live)}
+            for w in data["workers"].values():
+                s = live_of(w, live)
+                # An adopted session that is gone may have left its workspace to others.
+                ws = s["workspace_id"] if s else None if w.get("adopted") else w.get("workspace")
+                if ws in current and ws != parent:
+                    want[ws] = {"parent_workspace": parent}
+            for ws in set(want) | set(data.get("published", [])):
+                if ws not in current:
+                    continue
+                have = {k: v for k, v in current[ws].items()
+                        if k == "parent_workspace" or k.startswith("task_")}
+                new = want.get(ws, {})
+                changes = {k: None for k in have if k not in new}
+                changes.update({k: v for k, v in new.items() if have.get(k) != v})
+                report(ws, changes)
+            with board() as data:
+                data["coordinator"] = coord["terminal_id"]
+                data["published"] = sorted(want)
+    except (Exception, SystemExit) as e:
+        print(f"fz: note: could not update herdr's task list: {e}", file=sys.stderr)
+
+
 def sync():
     """Follow renames made in herdr: refresh each worker's ids, name and label."""
     if not load()["workers"]:
@@ -246,6 +374,7 @@ def spawn(a):
         data["workers"][a.name] = {"kind": a.kind, "path": str(path), "pane": pane,
                                    "branch": branch,
                                    "workspace": out["workspace"]["workspace_id"]}
+    publish()  # nest it before the agent finishes starting
     p = herdr("agent", "start", a.name, "--kind", a.kind, "--pane", pane,
               "--timeout", "60000", check=False)
     sync()  # records the terminal id
@@ -373,7 +502,7 @@ def assign(a):
                f"`fz` means {PLUGIN}/bin/fz. The base branch is {base()}. "
                f"Your task is #{a.task}: {task['text']}{note}")
         herdr("agent", "prompt", target(worker), msg)
-        task.update(status="active", worker=a.worker)
+        task.update(status="active", worker=a.worker, progress=0)
     print(f"task {a.task} -> {a.worker}")
 
 
@@ -401,6 +530,8 @@ def show(_):
     for tid, t in data["tasks"].items():
         after = f" after={','.join(t['after'])}" if t["after"] else ""
         result = f" => {t['result']}" if t["result"] else ""
+        if t["status"] == "active":
+            result = f" ({t.get('progress', 0)}%)"
         print(f"  #{tid} {t['status']:9} {t['worker'] or '-':10}{after} {t['text']}{result}")
 
 
@@ -418,6 +549,7 @@ def wait(a):
     deadline = time.time() + a.timeout
     while time.time() < deadline:
         sync()
+        publish()  # keeps blocked states and restarted herdr servers current
         data, live, news = load(), sessions(), []
         for tid in start:
             t = data["tasks"][tid]
@@ -484,13 +616,25 @@ def done(a):
                git("status", "--porcelain", cwd=worker["path"]) or \
                git("rev-list", "--count", f"{base()}..{branch}", cwd=ROOT) != "0":
                 sys.exit("fz: there is unlanded work. Commit and run `fz land` first.")
-        task.update(status="done", result=a.summary)
+        task.update(status="done", result=a.summary, progress=100)
     print(f"task {a.task} done")
+
+
+def progress(a):
+    """Run by a worker: report how far along its active task is (0-100)."""
+    if not 0 <= a.percent <= 100:
+        sys.exit("fz: percent must be 0-100")
+    with board() as data:
+        task = get(data, "tasks", a.task)
+        if task["status"] != "active":
+            sys.exit(f"fz: task {a.task} is {task['status']}")
+        task["progress"] = a.percent
+    print(f"task {a.task} {a.percent}%")
 
 
 def requeue(a):
     with board() as data:
-        get(data, "tasks", a.task).update(status="queued", worker=None)
+        get(data, "tasks", a.task).update(status="queued", worker=None, progress=0)
 
 
 def cancel(a):
@@ -561,6 +705,9 @@ cmd("start", start, arg("--kind", default="claude", choices=["claude", "agy"]))
 cmd("spawn", spawn, arg("name"), arg("--kind", default="claude", choices=["claude", "agy", "codex", "gemini"]))
 cmd("adopt", adopt, arg("target"), arg("name"),
     arg("--kind", choices=["claude", "agy", "codex", "gemini"]))
+cmd("coordinate", coordinate)
+cmd("here", here)
+cmd("progress", progress, arg("task"), arg("percent", type=int))
 cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
 cmd("assign", assign, arg("task"), arg("worker"))
 cmd("say", say, arg("worker"), arg("text"), arg("--wait", action="store_true"))
@@ -575,10 +722,12 @@ cmd("stop", stop, arg("worker"))
 cmd("rename", rename, arg("worker"), arg("new"))
 
 a = p.parse_args()
-if a.fn is not start and not find_project():
-    sys.exit("fz: not inside a git repository")
-if a.fn is not start:
+if a.fn not in (start, here):
+    if not find_project():
+        sys.exit("fz: not inside a git repository")
     sync()
     if hasattr(a, "worker"):
         a.worker = who(load(), a.worker)
 a.fn(a)
+if ROOT:
+    publish()

@@ -37,6 +37,21 @@ Then run `herdr server reload-config`.
 
 ## Use
 
+### From a session you are already in
+
+In a Claude Code or Antigravity pane in your project, ask the agent to run:
+
+    fz coordinate    # bin/fz in the plugin folder, see `herdr plugin list`
+
+or invoke the action that asks the focused agent to do it:
+
+    herdr plugin action invoke frenzy.here
+
+The session is renamed `coord-<project>` and keeps its conversation. No new
+workspace is opened.
+
+### In a new workspace
+
 1. Open a pane in herdr and `cd` into your project. It must be a git repository
    with at least one commit and a branch checked out.
 2. Press the shortcut, or run:
@@ -58,6 +73,11 @@ the raw output. Close that workspace when done.
 
 ## While it runs
 
+- With a herdr that supports it, workers are listed under the coordinator's
+  workspace (click the arrow to fold them), and viewing the coordinator shows a
+  collapsible task list with each task's progress. Older herdr versions ignore
+  this. The data is workspace metadata, so after a herdr restart it returns with
+  the next `fz` command.
 - Each worker has its own workspace. Click into it to watch or to answer
   approval prompts.
 - Workers merge into the branch you had checked out when the first one started.

@@ -1,9 +1,15 @@
 id = "frenzy"
 name = "frenzy"
-version = "0.2.0"
+version = "0.3.0"
 min_herdr_version = "0.9.5"
 description = "Coordinate parallel Claude Code and Antigravity agents in git worktrees"
 platforms = ["linux", "macos"]
+
+[[actions]]
+id = "here"
+title = "Make this agent the coordinator"
+contexts = ["workspace"]
+command = ["python3", "bin/fz", "here"]
 
 [[actions]]
 id = "claude"

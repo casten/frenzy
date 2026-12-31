@@ -5,6 +5,9 @@ from your worktree.
 
 1. Start with `git rebase --no-autostash <base branch>`.
 2. Work in small steps. After each working step: commit, then `fz land`.
+   After each step, and whenever you finish a clear part of the work, report it:
+   `fz progress TASK_NUMBER PERCENT`. The user watches this live, so estimate
+   honestly; `done` sets 100.
 3. On a conflict, read the other commits (`git log -p`) and keep both intents.
    If the two goals contradict each other, stop and ask.
 4. No unrelated refactoring, renaming or reformatting.
@@ -24,6 +27,7 @@ You work directly on the base branch, so the steps above do not apply.
 1. Do not rebase, reset, stash, or switch branches.
 2. Look at `git status` first. Files already changed there are not yours; if your
    task needs one of them, stop and ask.
-3. Commit in small steps, adding only your own files by name.
+3. Commit in small steps, adding only your own files by name. After each step,
+   run `fz progress TASK_NUMBER PERCENT`.
 4. When the task is complete and committed: `fz land` (runs the checks; nothing
    is merged), then `fz done TASK_NUMBER "summary"`.
