@@ -237,7 +237,7 @@ def rekey(data, old, new):
 
 # herdr shows these workspace tokens: workers nest under `parent_workspace`, and
 # the coordinator's `task_*` tokens fill its task list.
-MAX_TASKS = 28  # herdr keeps at most 32 tokens per workspace
+MAX_TASKS = 26  # herdr keeps at most 32 tokens per workspace
 RECENT_DONE = 8
 
 
@@ -254,6 +254,20 @@ def task_tokens(data, live):
         value = "|".join([status, str(t.get("progress", 0)), (t["worker"] or "")[:16],
                           " ".join(t["text"].split())])
         tokens[f"task_{tid}"] = value[:80].strip()
+    # "task:dep+dep" entries, split to fit herdr's 80 characters per token.
+    numbers = {tid for tid, _ in shown}
+    chunks = []
+    for tid, t in sorted(shown, key=lambda x: int(x[0])):
+        after = [d for d in t["after"] if d in numbers]
+        if not after:
+            continue
+        entry = f"{tid}:{'+'.join(after)}"[:80]
+        if chunks and len(chunks[-1]) + len(entry) < 80:
+            chunks[-1] += "," + entry
+        else:
+            chunks.append(entry)
+    for i, chunk in enumerate(chunks[:3]):
+        tokens["task_tree" + (f"_{i + 1}" if i else "")] = chunk
     hidden = len(open_tasks) - MAX_TASKS
     if hidden > 0:
         tokens["task_more"] = str(hidden)
@@ -500,7 +514,11 @@ def assign(a):
                         f"{want}. Stay on it.")
         msg = (f"You are worker '{a.worker}'. Follow {PLUGIN}/WORKER.md. "
                f"`fz` means {PLUGIN}/bin/fz. The base branch is {base()}. "
-               f"Your task is #{a.task}: {task['text']}{note}")
+               f"Your task is #{a.task}: {task['text']}{note}\n\n"
+               "The user watches your progress live, so report it: run "
+               f"`{PLUGIN}/bin/fz progress {a.task} PERCENT` once you have a plan, again "
+               "after each step (at least every few minutes of work), with your honest "
+               "estimate of how much of the task is complete.")
         herdr("agent", "prompt", target(worker), msg)
         task.update(status="active", worker=a.worker, progress=0)
     print(f"task {a.task} -> {a.worker}")
@@ -572,11 +590,16 @@ def land(_):
     here = git("rev-parse", "--show-toplevel")
     branch = git("branch", "--show-current")
     data = load()
+    mine = next((n for n, w in data["workers"].items() if Path(w["path"]) == Path(here)), None)
+    tid = active(data, mine) if mine else None
+    remind = (f"now report progress: {PLUGIN}/bin/fz progress {tid} PERCENT "
+              f"(last reported {data['tasks'][tid].get('progress', 0)}%)") if tid else ""
     name, w = next(((n, w) for n, w in data["workers"].items()
                     if w.get("adopted") and Path(w["path"]) == Path(here)), (None, {}))
     if in_place(w):
         verify_in_place(data["tasks"].get(active(data, name)))
         print(f"nothing to merge: commits in {ROOT} are already on {base()}")
+        print(remind)
         return
     if w:
         if branch != w["branch"]:
@@ -597,6 +620,7 @@ def land(_):
         check(here)
         git("merge", "--ff-only", branch, cwd=ROOT)
     print(f"landed {branch} on {main}")
+    print(remind)
 
 
 def worker_branch(w, name):
