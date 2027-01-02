@@ -21,6 +21,7 @@ def herdr(*args, check=True):
 
 PLUGIN = Path(__file__).resolve().parent.parent
 ROOT = STATE = None  # the project being worked on, set by find_project()
+FOREIGN = False  # True when a coordinator is looking at another project's board
 
 
 def find_project(cwd=None):
@@ -32,6 +33,23 @@ def find_project(cwd=None):
     common = Path(p.stdout.strip())
     ROOT, STATE = common.parent, common / "frenzy"  # state is never committed
     return True
+
+
+def coordinated_project():
+    """The main folder of the project the calling pane coordinates, if any. Taken
+    from where its agent session runs, which `cd` in a command does not change."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    if os.environ.get("HERDR_ENV") != "1" or not pane:
+        return None
+    s = next((s for s in sessions() if s["pane_id"] == pane), None)
+    cwd = (s or {}).get("cwd") or ""
+    if not (s and (s.get("name") or "").startswith("coord-") and Path(cwd).is_dir()):
+        return None
+    p = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd, check=False)
+    if p.returncode:
+        return None
+    root = Path(p.stdout.strip()).parent
+    return root if coordinator_name(root) == s["name"] else None
 
 
 def base():
@@ -79,8 +97,8 @@ def start(a):
              "`herdr plugin log --plugin frenzy`.", cwd)
 
 
-def coordinator_name():
-    return "coord-" + re.sub(r"[^a-z0-9_-]", "-", ROOT.name.lower())[:26]
+def coordinator_name(root=None):
+    return "coord-" + re.sub(r"[^a-z0-9_-]", "-", (root or ROOT).name.lower())[:26]
 
 
 def in_project(cwd):
@@ -304,7 +322,7 @@ def report(workspace, changes):
 def publish():
     """Bring herdr's view of the board up to date. Best effort: the board is the
     truth, so a failure here never fails a command."""
-    if not (STATE / "board.json").exists() or os.environ.get("HERDR_ENV") != "1":
+    if FOREIGN or not (STATE / "board.json").exists() or os.environ.get("HERDR_ENV") != "1":
         return
     try:
         with lock("publish"):
@@ -802,6 +820,15 @@ a = p.parse_args()
 if a.fn not in (start, here):
     if not find_project():
         sys.exit("fz: not inside a git repository")
+    own = coordinated_project()
+    if own and own != ROOT:
+        where = (f"you coordinate {own}, but this is {ROOT}'s board. "
+                 f"Run fz from {own}, by its full path")
+        # Enough to wind down workers that were started on the wrong board.
+        if a.fn not in (show, read, say, stop):
+            sys.exit(f"fz: {where}.")
+        FOREIGN = True
+        print(f"fz: warning: {where}.", file=sys.stderr)
     sync()
     if hasattr(a, "worker"):
         a.worker = who(load(), a.worker)
