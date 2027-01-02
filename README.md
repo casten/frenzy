@@ -75,8 +75,9 @@ the raw output. Close that workspace when done.
 
 - With a herdr that supports it, workers are listed under the coordinator's
   workspace (click the arrow to fold them), and viewing the coordinator shows a
-  collapsible task list with each task's progress. Older herdr versions ignore
-  this. The data is workspace metadata, so after a herdr restart it returns with
+  collapsible Running Tasks list with each task's progress; click a task to jump
+  to its worker. Questions a worker asks with `fz ask` are listed below it, where
+  you can click one and type the answer. Older herdr versions ignore this. The data is workspace metadata, so after a herdr restart it returns with
   the next `fz` command.
 - Each worker has its own workspace. Click into it to watch or to answer
   approval prompts.

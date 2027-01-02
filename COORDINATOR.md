@@ -52,4 +52,7 @@ first.
   assign whatever is unblocked and report to the user, then wait again.
 - If a worker is blocked on an approval prompt, tell the user. Never answer
   approval prompts yourself.
+- A worker's `fz ask` question is shown to the user, who can answer it directly.
+  Do not answer it for them; if they give you the answer, pass it on with
+  `fz say`.
 - If a worker stopped without finishing, `fz read` it before deciding.

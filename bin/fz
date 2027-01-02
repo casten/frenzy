@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """fz: task board and worker control for parallel agents in herdr."""
-import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, time
+import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, textwrap, time
 from pathlib import Path
 
 
@@ -236,7 +236,8 @@ def rekey(data, old, new):
 
 
 # herdr shows these workspace tokens: workers nest under `parent_workspace`, and
-# the coordinator's `task_*` tokens fill its task list.
+# the coordinator's `task_*` tokens fill its task list. On a worker, `parent_task`
+# links its task to its workspace and `question*` asks the user something.
 MAX_TASKS = 26  # herdr keeps at most 32 tokens per workspace
 RECENT_DONE = 8
 
@@ -268,10 +269,24 @@ def task_tokens(data, live):
             chunks.append(entry)
     for i, chunk in enumerate(chunks[:3]):
         tokens["task_tree" + (f"_{i + 1}" if i else "")] = chunk
-    hidden = len(open_tasks) - MAX_TASKS
-    if hidden > 0:
-        tokens["task_more"] = str(hidden)
     return tokens
+
+
+def worker_tokens(data, worker, parent):
+    tokens = {"parent_workspace": parent}
+    tid = active(data, worker)
+    if tid:
+        tokens["parent_task"] = tid
+        # herdr allows 80 characters per token.
+        chunks = textwrap.wrap(data["tasks"][tid].get("question", ""), 80,
+                               max_lines=3, placeholder=" …")
+        for i, chunk in enumerate(chunks):
+            tokens["question" + (f"_{i + 1}" if i else "")] = chunk
+    return tokens
+
+
+def ours(key):
+    return key in ("parent_workspace", "parent_task") or key.startswith(("task_", "question"))
 
 
 def report(workspace, changes):
@@ -303,17 +318,16 @@ def publish():
             current = {x["workspace_id"]: x.get("tokens") or {} for x in out}
             parent = coord["workspace_id"]
             want = {parent: task_tokens(data, live)}
-            for w in data["workers"].values():
+            for name, w in data["workers"].items():
                 s = live_of(w, live)
                 # An adopted session that is gone may have left its workspace to others.
                 ws = s["workspace_id"] if s else None if w.get("adopted") else w.get("workspace")
                 if ws in current and ws != parent:
-                    want[ws] = {"parent_workspace": parent}
+                    want[ws] = worker_tokens(data, name, parent)
             for ws in set(want) | set(data.get("published", [])):
                 if ws not in current:
                     continue
-                have = {k: v for k, v in current[ws].items()
-                        if k == "parent_workspace" or k.startswith("task_")}
+                have = {k: v for k, v in current[ws].items() if ours(k)}
                 new = want.get(ws, {})
                 changes = {k: None for k in have if k not in new}
                 changes.update({k: v for k, v in new.items() if have.get(k) != v})
@@ -518,14 +532,22 @@ def assign(a):
                "The user watches your progress live, so report it: run "
                f"`{PLUGIN}/bin/fz progress {a.task} PERCENT` once you have a plan, again "
                "after each step (at least every few minutes of work), with your honest "
-               "estimate of how much of the task is complete.")
+               "estimate of how much of the task is complete.\n"
+               "If you need an answer from the user, do not just ask in your reply: run "
+               f'`{PLUGIN}/bin/fz ask {a.task} "QUESTION"`, then stop and wait. Report '
+               "progress again as soon as you have the answer.")
         herdr("agent", "prompt", target(worker), msg)
-        task.update(status="active", worker=a.worker, progress=0)
+        task.update(status="active", worker=a.worker, progress=0, question="")
     print(f"task {a.task} -> {a.worker}")
 
 
 def say(a):
-    w = get(load(), "workers", a.worker)
+    with board() as data:
+        w = get(data, "workers", a.worker)
+        tid = active(data, a.worker)
+        if tid:
+            data["tasks"][tid]["question"] = ""  # this is taken as the reply
+    publish()
     herdr("agent", "prompt", target(w), a.text,
           *(["--wait", "--timeout", "600000"] if a.wait else []))
     if a.wait:
@@ -577,7 +599,8 @@ def wait(a):
             state = state_of(data, t["worker"], live)
             quiet[tid] = quiet.get(tid, 0) + 1 if state != "working" else 0
             if quiet[tid] >= 3:  # not just a momentary pause
-                news.append(f"task {tid}: {t['worker']} is {state} but has not finished")
+                asks = f"; it asks: {t['question']}" if t.get("question") else ""
+                news.append(f"task {tid}: {t['worker']} is {state} but has not finished{asks}")
         if news:
             print("\n".join(news))
             return
@@ -640,7 +663,7 @@ def done(a):
                git("status", "--porcelain", cwd=worker["path"]) or \
                git("rev-list", "--count", f"{base()}..{branch}", cwd=ROOT) != "0":
                 sys.exit("fz: there is unlanded work. Commit and run `fz land` first.")
-        task.update(status="done", result=a.summary, progress=100)
+        task.update(status="done", result=a.summary, progress=100, question="")
     print(f"task {a.task} done")
 
 
@@ -652,18 +675,32 @@ def progress(a):
         task = get(data, "tasks", a.task)
         if task["status"] != "active":
             sys.exit(f"fz: task {a.task} is {task['status']}")
-        task["progress"] = a.percent
+        task.update(progress=a.percent, question="")  # it is working again
     print(f"task {a.task} {a.percent}%")
+
+
+def ask(a):
+    """Run by a worker: put a question for the user on its active task."""
+    question = " ".join(a.question.split())
+    if not question:
+        sys.exit("fz: the question is empty")
+    with board() as data:
+        task = get(data, "tasks", a.task)
+        if task["status"] != "active":
+            sys.exit(f"fz: task {a.task} is {task['status']}")
+        task["question"] = question
+    notify(f"question from {task['worker']}", question)
+    print("the user can now see it; stop here and wait for the answer")
 
 
 def requeue(a):
     with board() as data:
-        get(data, "tasks", a.task).update(status="queued", worker=None, progress=0)
+        get(data, "tasks", a.task).update(status="queued", worker=None, progress=0, question="")
 
 
 def cancel(a):
     with board() as data:
-        get(data, "tasks", a.task).update(status="cancelled")
+        get(data, "tasks", a.task).update(status="cancelled", question="")
 
 
 def stop(a):
@@ -732,6 +769,7 @@ cmd("adopt", adopt, arg("target"), arg("name"),
 cmd("coordinate", coordinate)
 cmd("here", here)
 cmd("progress", progress, arg("task"), arg("percent", type=int))
+cmd("ask", ask, arg("task"), arg("question"))
 cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
 cmd("assign", assign, arg("task"), arg("worker"))
 cmd("say", say, arg("worker"), arg("text"), arg("--wait", action="store_true"))

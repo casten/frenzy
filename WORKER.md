@@ -8,8 +8,11 @@ from your worktree.
    After each step, and whenever you finish a clear part of the work, report it:
    `fz progress TASK_NUMBER PERCENT`. The user watches this live, so estimate
    honestly; `done` sets 100.
+   When you need an answer from the user, run `fz ask TASK_NUMBER "question"`,
+   then stop and wait; the user sees it and can reply from there. Keep it short
+   and answerable on its own. Report progress again once you have the answer.
 3. On a conflict, read the other commits (`git log -p`) and keep both intents.
-   If the two goals contradict each other, stop and ask.
+   If the two goals contradict each other, ask and stop.
 4. No unrelated refactoring, renaming or reformatting.
 5. When the task is complete and landed: `fz done TASK_NUMBER "summary"`.
    If you cannot finish, say why and stop without running `done`.
