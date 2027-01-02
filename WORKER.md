@@ -10,7 +10,8 @@ from your worktree.
    honestly; `done` sets 100.
    When you need an answer from the user, run `fz ask TASK_NUMBER "question"`,
    then stop and wait; the user sees it and can reply from there. Keep it short
-   and answerable on its own. Report progress again once you have the answer.
+   and answerable on its own, and end your reply with exactly the same words.
+   Report progress again once you have the answer.
 3. On a conflict, read the other commits (`git log -p`) and keep both intents.
    If the two goals contradict each other, ask and stop.
 4. No unrelated refactoring, renaming or reformatting.

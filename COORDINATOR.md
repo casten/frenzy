@@ -54,7 +54,8 @@ first.
   approval prompts yourself.
 - When you need an answer from the user, also run `fz ask "QUESTION"` as the
   last thing before you stop, so it shows in their Questions list. Keep it short
-  and answerable on its own. Once they answer, run `fz ask --clear` first.
+  and answerable on its own, and end your reply with exactly the same words.
+  Once they answer, run `fz ask --clear` first.
 - A worker's `fz ask` question is shown to the user, who can answer it directly.
   Do not answer it for them; if they give you the answer, pass it on with
   `fz say`.

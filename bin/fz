@@ -238,7 +238,7 @@ def rekey(data, old, new):
 # herdr shows these workspace tokens: workers nest under `parent_workspace`, and
 # the coordinator's `task_*` tokens fill its task list. On a worker, `parent_task`
 # links its task to its workspace and `question*` asks the user something.
-MAX_TASKS = 25  # herdr keeps at most 32 tokens per workspace
+MAX_TASKS = 22  # herdr keeps at most 32 tokens per workspace
 RECENT_DONE = 8
 
 
@@ -274,7 +274,7 @@ def task_tokens(data, live):
 
 def question_tokens(question):
     # herdr allows 80 characters per token.
-    chunks = textwrap.wrap(question, 80, max_lines=3, placeholder=" …")
+    chunks = textwrap.wrap(question, 80, max_lines=6, placeholder=" …")
     return {"question" + (f"_{i + 1}" if i else ""): c for i, c in enumerate(chunks)}
 
 
@@ -704,7 +704,8 @@ def ask(a):
             data["question"] = question
     if question:
         notify(f"question from {asker}", question)
-        print("the user can now see it; stop here and wait for the answer")
+        print("The user can now see it. End your reply with this exact line, as plain text, "
+              "so it can be highlighted in your pane, then wait for the answer:\n" + question)
 
 
 def requeue(a):
