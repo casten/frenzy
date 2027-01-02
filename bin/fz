@@ -238,7 +238,7 @@ def rekey(data, old, new):
 # herdr shows these workspace tokens: workers nest under `parent_workspace`, and
 # the coordinator's `task_*` tokens fill its task list. On a worker, `parent_task`
 # links its task to its workspace and `question*` asks the user something.
-MAX_TASKS = 26  # herdr keeps at most 32 tokens per workspace
+MAX_TASKS = 25  # herdr keeps at most 32 tokens per workspace
 RECENT_DONE = 8
 
 
@@ -272,16 +272,18 @@ def task_tokens(data, live):
     return tokens
 
 
+def question_tokens(question):
+    # herdr allows 80 characters per token.
+    chunks = textwrap.wrap(question, 80, max_lines=3, placeholder=" …")
+    return {"question" + (f"_{i + 1}" if i else ""): c for i, c in enumerate(chunks)}
+
+
 def worker_tokens(data, worker, parent):
     tokens = {"parent_workspace": parent}
     tid = active(data, worker)
     if tid:
         tokens["parent_task"] = tid
-        # herdr allows 80 characters per token.
-        chunks = textwrap.wrap(data["tasks"][tid].get("question", ""), 80,
-                               max_lines=3, placeholder=" …")
-        for i, chunk in enumerate(chunks):
-            tokens["question" + (f"_{i + 1}" if i else "")] = chunk
+        tokens.update(question_tokens(data["tasks"][tid].get("question", "")))
     return tokens
 
 
@@ -317,7 +319,8 @@ def publish():
             out = json.loads(herdr("workspace", "list").stdout)["result"]["workspaces"]
             current = {x["workspace_id"]: x.get("tokens") or {} for x in out}
             parent = coord["workspace_id"]
-            want = {parent: task_tokens(data, live)}
+            want = {parent: {**task_tokens(data, live),
+                             **question_tokens(data.get("question", ""))}}
             for name, w in data["workers"].items():
                 s = live_of(w, live)
                 # An adopted session that is gone may have left its workspace to others.
@@ -680,17 +683,28 @@ def progress(a):
 
 
 def ask(a):
-    """Run by a worker: put a question for the user on its active task."""
-    question = " ".join(a.question.split())
-    if not question:
-        sys.exit("fz: the question is empty")
+    """Put a question for the user: `ask TASK "..."` from a worker, `ask "..."`
+    from the coordinator, which removes it with `ask --clear` once answered."""
+    words = list(a.words)
+    tid = words.pop(0) if len(words) == 2 else None
+    question = " ".join(words[0].split()) if len(words) == 1 else ""
+    if bool(question) == a.clear or (a.clear and a.words):
+        sys.exit('fz: use `ask TASK "question"`, `ask "question"` or `ask --clear`')
     with board() as data:
-        task = get(data, "tasks", a.task)
-        if task["status"] != "active":
-            sys.exit(f"fz: task {a.task} is {task['status']}")
-        task["question"] = question
-    notify(f"question from {task['worker']}", question)
-    print("the user can now see it; stop here and wait for the answer")
+        if tid:
+            task = get(data, "tasks", tid)
+            if task["status"] != "active":
+                sys.exit(f"fz: task {tid} is {task['status']}")
+            task["question"], asker = question, task["worker"]
+        else:
+            pane, asker = os.environ.get("HERDR_PANE_ID"), coordinator_name()
+            if not any(s["pane_id"] == pane and (s.get("name") == asker or
+                       s.get("terminal_id") == data.get("coordinator")) for s in sessions()):
+                sys.exit('fz: only the coordinator asks without a task: `ask TASK "question"`')
+            data["question"] = question
+    if question:
+        notify(f"question from {asker}", question)
+        print("the user can now see it; stop here and wait for the answer")
 
 
 def requeue(a):
@@ -769,7 +783,7 @@ cmd("adopt", adopt, arg("target"), arg("name"),
 cmd("coordinate", coordinate)
 cmd("here", here)
 cmd("progress", progress, arg("task"), arg("percent", type=int))
-cmd("ask", ask, arg("task"), arg("question"))
+cmd("ask", ask, arg("words", nargs="*"), arg("--clear", action="store_true"))
 cmd("add", add, arg("text"), arg("--after", nargs="+", default=[]))
 cmd("assign", assign, arg("task"), arg("worker"))
 cmd("say", say, arg("worker"), arg("text"), arg("--wait", action="store_true"))
