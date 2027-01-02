@@ -18,8 +18,13 @@ worktree.
 
     herdr plugin install casten/frenzy
 
-herdr shows what the plugin contains and asks you to confirm. Check that it
-worked:
+herdr shows what the plugin contains and asks you to confirm. Frenzy then asks
+whether to install its `/frenzy` skill for Claude Code, which starts a
+coordinator when you type `/frenzy`. No answer within 60 seconds means no, and
+nothing is asked without a terminal. To install it later, or from a linked
+checkout, run `bin/fz install-skill`.
+
+Check that the install worked:
 
     herdr plugin action list --plugin frenzy
 

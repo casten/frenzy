@@ -5,6 +5,10 @@ min_herdr_version = "0.9.5"
 description = "Coordinate parallel Claude Code and Antigravity agents in git worktrees"
 platforms = ["linux", "macos"]
 
+# Run by `herdr plugin install` and `update`. Offers the /frenzy skill.
+[[build]]
+command = ["python3", "bin/fz", "install-skill"]
+
 [[actions]]
 id = "here"
 title = "Make this agent the coordinator"
